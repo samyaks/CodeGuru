@@ -10,6 +10,21 @@ jobs:
     name: Typecheck & Build
     runs-on: ubuntu-latest
 
+    # Throwaway Postgres for the row-level-security check
+    # (server/lib/migrations-rls.test.js applies every migration to it).
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - uses: actions/checkout@v5
 
@@ -60,6 +75,12 @@ jobs:
           server/services/ask/tools/tools.test.js
           server/services/ask/agent.test.js
           server/routes/ask.test.js
+
+      - name: Row-level security on every table (applies all migrations)
+        working-directory: app
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: node --test server/lib/migrations-rls.test.js
 
       - name: TypeScript check (client)
         run: npm run typecheck
