@@ -25,12 +25,24 @@
 --     `migrations-rls.test.js` additionally fails CI if a new table is
 --     created without enabling RLS.
 --
--- Requirement: the server's DATABASE_URL role must be the tables' owner (the
--- same `postgres` role DATABASE_URL_DIRECT uses) or have BYPASSRLS. The guard
--- below aborts this migration — changing nothing — if any listed table is
--- owned by someone else, since that role would then lose access.
+-- Requirement: the server's DATABASE_URL role must be the tables' owner. In
+-- .env.example both DATABASE_URL (pooler user postgres.<ref>) and
+-- DATABASE_URL_DIRECT (user postgres) sign in as `postgres`, the role that
+-- ran every migration. The guard below assumes that: it aborts this migration,
+-- changing nothing, if any listed table is owned by a role other than the one
+-- running it.
+--
+-- Locking: ENABLE ROW LEVEL SECURITY takes a brief ACCESS EXCLUSIVE lock on
+-- each table, held until this file commits. lock_timeout makes it give up
+-- (and roll back) instead of queueing behind a long query and blocking the
+-- running app; the runner then exits non-zero and the next start retries.
+--
+-- Supabase will now show an INFO-level `rls_enabled_no_policy` note for these
+-- tables. That is expected: no policy means the Data API roles get nothing.
 --
 -- Idempotent: safe to re-run under migrate:force.
+
+SET LOCAL lock_timeout = '10s';
 
 DO $$
 DECLARE
@@ -119,10 +131,12 @@ BEGIN
     END LOOP;
   END LOOP;
 
-  -- Sequences behind SERIAL/IDENTITY columns: the Data API roles never need them.
+  -- Sequences (none today; every id is TEXT) and anything created later by
+  -- this role. Functions too: the Data API exposes them as /rpc endpoints.
   FOREACH r IN ARRAY api_roles LOOP
     EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', r);
     EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I', r);
     EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM %I', r);
+    EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM %I', r);
   END LOOP;
 END $$;

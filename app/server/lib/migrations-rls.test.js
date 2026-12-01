@@ -6,13 +6,15 @@
 //      038 or enabled by its own later migration. This is what stops a new
 //      table from reopening the Supabase Data API hole.
 //   2. A live check against a throwaway Postgres, run when TEST_DATABASE_URL
-//      is set (CI starts one). It recreates Supabase's API roles, applies every
+//      is set (CI starts one, and the check fails rather than skips in CI if
+//      it is missing). It recreates Supabase's API roles, applies every
 //      migration as a non-superuser owner the way the runner does, and checks
 //      that the server role can still read and write while anon and
 //      authenticated can do neither.
 //
-// TEST_DATABASE_URL must point at a disposable database as a superuser: the
-// live check drops and recreates a database named takeoff_rls_test.
+// TEST_DATABASE_URL must point at a disposable cluster as a superuser: the
+// live check drops and recreates a database named takeoff_rls_test and leaves
+// the roles anon, authenticated, takeoff_rls_owner and takeoff_rls_other.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -32,7 +34,7 @@ function stripComments(sql) {
 
 function tableNames(sql, verb) {
   const re = new RegExp(
-    `^\\s*${verb}\\s+table\\s+(?:if\\s+(?:not\\s+)?exists\\s+)?(?:public\\.)?"?([a-z0-9_]+)"?`,
+    `^\\s*${verb}\\s+(?:unlogged\\s+)?table\\s+(?:if\\s+(?:not\\s+)?exists\\s+)?(?:"?public"?\\.)?"?([a-z0-9_]+)"?`,
     'gim'
   );
   return [...stripComments(sql).matchAll(re)].map((m) => m[1].toLowerCase());
@@ -72,8 +74,7 @@ test('every table a migration creates has row-level security turned on', () => {
     [],
     `These tables are reachable through Supabase's Data API with RLS off. ` +
       `In the migration that creates a table, add ` +
-      `"ALTER TABLE <name> ENABLE ROW LEVEL SECURITY;" and ` +
-      `"REVOKE ALL ON TABLE <name> FROM anon, authenticated;".`
+      `"ALTER TABLE <name> ENABLE ROW LEVEL SECURITY;" (see migrations/README.md).`
   );
 });
 
@@ -87,22 +88,27 @@ test('038 lists only tables the migrations actually create', () => {
 
 const DB_URL = process.env.TEST_DATABASE_URL;
 
-test('live: server role keeps access, anon and authenticated are shut out', { skip: !DB_URL && 'TEST_DATABASE_URL not set' }, async () => {
+const SKIP_LIVE = !DB_URL && !process.env.CI && 'TEST_DATABASE_URL not set';
+
+test('live: server role keeps access, anon and authenticated are shut out', { skip: SKIP_LIVE }, async () => {
+  assert.ok(DB_URL, 'TEST_DATABASE_URL must be set in CI');
   const { Client } = require('pg');
   const DB = 'takeoff_rls_test';
   const OWNER = 'takeoff_rls_owner';
   const OWNER_PW = 'rls-test-only';
+  const OTHER = 'takeoff_rls_other';
 
   const admin = new Client({ connectionString: DB_URL });
   await admin.connect();
   try {
-    await admin.query(`DROP DATABASE IF EXISTS ${DB}`);
+    await admin.query(`DROP DATABASE IF EXISTS ${DB} WITH (FORCE)`);
     // Supabase's API roles. NOLOGIN like the real ones; SET ROLE reaches them.
     for (const role of ['anon', 'authenticated']) {
       await admin.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${role}') THEN CREATE ROLE ${role} NOLOGIN; END IF; END $$`);
     }
     await admin.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${OWNER}') THEN CREATE ROLE ${OWNER} LOGIN PASSWORD '${OWNER_PW}' NOSUPERUSER NOBYPASSRLS; END IF; END $$`);
-    await admin.query(`GRANT anon, authenticated TO ${OWNER}`);
+    await admin.query(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${OTHER}') THEN CREATE ROLE ${OTHER} NOLOGIN; END IF; END $$`);
+    await admin.query(`GRANT anon, authenticated, ${OTHER} TO ${OWNER}`);
     await admin.query(`CREATE DATABASE ${DB} OWNER ${OWNER}`);
   } finally {
     await admin.end();
@@ -113,8 +119,8 @@ test('live: server role keeps access, anon and authenticated are shut out', { sk
   url.password = OWNER_PW;
   url.pathname = `/${DB}`;
   const db = new Client({ connectionString: url.toString() });
-  await db.connect();
   try {
+    await db.connect();
     // What Supabase does for the postgres role: the API roles get everything
     // in public by default. 038 must undo this for Takeoff's tables.
     await db.query('GRANT USAGE ON SCHEMA public TO anon, authenticated');
@@ -131,15 +137,16 @@ test('live: server role keeps access, anon and authenticated are shut out', { sk
       await db.query('COMMIT');
     }
 
-    // Re-running 038 (migrate:force) must succeed and change nothing.
+    // Re-running 038 (migrate:force) must succeed; the checks below then
+    // describe the state after the re-run.
     await db.query('BEGIN');
     await db.query(fs.readFileSync(path.join(MIGRATIONS_DIR, RLS_MIGRATION), 'utf8'));
     await db.query('COMMIT');
 
     const { rows: tables } = await db.query(
-      `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+      `SELECT c.relname, c.relkind, c.relrowsecurity, c.relforcerowsecurity
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY 1`
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY 1`
     );
     assert.ok(tables.length >= 50, `expected the full schema, got ${tables.length} tables`);
     const off = tables.filter((t) => !t.relrowsecurity).map((t) => t.relname);
@@ -147,8 +154,9 @@ test('live: server role keeps access, anon and authenticated are shut out', { sk
     const forced = tables.filter((t) => t.relforcerowsecurity).map((t) => t.relname);
     assert.deepEqual(forced, [], 'RLS is not forced, so the owning server role keeps access');
 
-    // Same as the 51 tables Supabase flagged.
-    assert.deepEqual(new Set(tables.map((t) => t.relname)), rlsListedIn038());
+    // The database agrees with what the static check parsed from the SQL, so
+    // anything the parser misses (a view, a table made in a DO block) fails here.
+    assert.deepEqual(new Set(tables.map((t) => t.relname)), liveTablesFromSql().live);
 
     // The server role (table owner) still reads and writes.
     await db.query(`INSERT INTO waitlist (id, email, source) VALUES ('rls-test', 'rls@example.com', 'test')`);
@@ -177,11 +185,30 @@ test('live: server role keeps access, anon and authenticated are shut out', { sk
       await assert.rejects(db.query('SELECT 1 FROM rls_future_probe'), /permission denied/);
       await db.query('RESET ROLE');
     }
+
+    // The ownership guard: a table owned by another role aborts 038 with
+    // nothing changed.
+    await db.query(`GRANT CREATE ON SCHEMA public TO ${OTHER}`); // needed to own a table there
+    await db.query(`ALTER TABLE waitlist DISABLE ROW LEVEL SECURITY`);
+    await db.query(`ALTER TABLE waitlist OWNER TO ${OTHER}`);
+    await db.query('BEGIN');
+    await assert.rejects(
+      db.query(fs.readFileSync(path.join(MIGRATIONS_DIR, RLS_MIGRATION), 'utf8')),
+      /038_enable_rls: public\.waitlist is owned by/
+    );
+    await db.query('ROLLBACK');
+    const { rows: after } = await db.query(`SELECT relrowsecurity FROM pg_class WHERE oid = 'public.waitlist'::regclass`);
+    assert.equal(after[0].relrowsecurity, false, 'guard aborted before changing anything');
   } finally {
-    await db.end();
+    await db.end().catch(() => {});
     const admin2 = new Client({ connectionString: DB_URL });
-    await admin2.connect();
-    await admin2.query(`DROP DATABASE IF EXISTS ${DB}`).catch(() => {});
-    await admin2.end();
+    try {
+      await admin2.connect();
+      await admin2.query(`DROP DATABASE IF EXISTS ${DB} WITH (FORCE)`);
+    } catch (err) {
+      console.warn(`[migrations-rls.test] cleanup failed: ${err.message}`);
+    } finally {
+      await admin2.end().catch(() => {});
+    }
   }
 });
