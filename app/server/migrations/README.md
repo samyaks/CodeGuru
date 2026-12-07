@@ -38,6 +38,24 @@ DDL as described above. If you need DO blocks or Postgres-specific features
 (`jsonb_typeof`, `pg_constraint` lookups, etc.), that's fine — we target
 Postgres, not ANSI SQL.
 
+### New tables must turn on row-level security
+
+Supabase serves the `public` schema over its Data API to anyone holding the
+(public) anon key. The server reaches tables only through `pg` as their owner,
+which RLS does not restrict, so every new table must end its migration with:
+
+```sql
+ALTER TABLE <name> ENABLE ROW LEVEL SECURITY;
+```
+
+`server/lib/migrations-rls.test.js` fails CI when a created table is missing
+this. Since `038`, tables created by the migration role are no longer granted
+to `anon` / `authenticated` by default, so no `REVOKE` is needed. Don't
+`FORCE` RLS: that would apply it to the owner and cut the server off.
+
+Supabase lists these tables under the INFO-level `rls_enabled_no_policy`
+note. That is expected: nothing reads them through the Data API.
+
 ## Applied migrations
 
 - `001_initial.sql` — port of the original SQLite schema.
@@ -103,3 +121,10 @@ Postgres, not ANSI SQL.
   only a hash of the token is stored), `recommendations` (a committing action
   from a member without GitHub write access, confirmed by one who has it) and
   `user_github_links` (the GitHub account each user connected).
+- `038_enable_rls.sql` — turns on row-level security for all 51 tables
+  (clears Supabase's `rls_disabled_in_public` and `sensitive_columns_exposed`
+  errors) and revokes `anon` / `authenticated` table, sequence and default
+  privileges. No policies: the browser never queries tables, and the server
+  connects as the tables' owner. Aborts with no changes if any table has a
+  different owner than the role running it, and gives up after a 10 s lock
+  wait rather than blocking the running app.
